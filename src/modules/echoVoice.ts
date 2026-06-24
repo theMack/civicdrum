@@ -4,7 +4,6 @@
  * Falls back to Web Speech API if Edge Function unavailable
  *
  * Voice: J.P. McNealy's cloned voice from ElevenLabs
- * A voter presses one button and hears their ballot in their community's voice
  */
 
 import type { Race, Amendment } from "./ballotData";
@@ -27,10 +26,6 @@ Rules:
 - Never tell voters who to vote for.
 - Speak in second person: "you," "your community," "your neighborhood."`;
 
-/**
- * Generate plain language explanation via Claude API
- * Called server-side in production; falls back to pre-written text
- */
 export async function explainBallotItem(
   item: Race | Amendment,
 ): Promise<string> {
@@ -40,7 +35,7 @@ export async function explainBallotItem(
   const prompt =
     item.type === "amendment"
       ? `Explain this Kentucky constitutional amendment in plain language:\n\nTitle: ${(item as Amendment).title}\nNumber: ${(item as Amendment).number}\n\nReference: ${item.plainLanguage}`
-      : `Explain this ballot race in plain language:\n\nOffice: ${(item as Race).office}\n${(item as Race).district ? `District: ${(item as Race).district}\n` : ""}Candidates: ${(item as Race).candidates.map((c) => `${c.name} (${c.party}${c.incumbent ? ", current officeholder" : ""})`).join(", ")}\n\nReference: ${item.plainLanguage}`;
+      : `Explain this ballot race in plain language:\n\nOffice: ${(item as Race).office}\n${(item as Race).district ? `District: ${(item as Race).district}\n` : ""}Candidates: ${(item as Race).candidates.map((c: { name: string; party: string; incumbent?: boolean }) => `${c.name} (${c.party}${c.incumbent ? ", current officeholder" : ""})`).join(", ")}\n\nReference: ${item.plainLanguage}`;
 
   try {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -66,9 +61,6 @@ export async function explainBallotItem(
   }
 }
 
-/**
- * Build full voice script for the ballot
- */
 export async function buildVoiceScript(
   items: (Race | Amendment)[],
   _neighborhood: string,
@@ -84,14 +76,11 @@ export async function buildVoiceScript(
   );
 }
 
-/**
- * ElevenLabs voice reader — proxied through Supabase Edge Function
- * Falls back to Web Speech API if Edge Function call fails
- */
 export class VoiceReader {
   private currentAudio: HTMLAudioElement | null = null;
   private synth: SpeechSynthesis | null = null;
-  private useEdgeFunction: boolean = true;
+  private stopped = false;
+  private useEdgeFunction = true;
   public speaking = false;
 
   constructor() {
@@ -100,23 +89,30 @@ export class VoiceReader {
 
   async speak(text: string, onEnd?: () => void): Promise<void> {
     this.stop();
+    this.stopped = false;
     this.speaking = true;
+
+    // Wrap onEnd to check stopped flag before firing
+    const safeOnEnd = () => {
+      if (!this.stopped) onEnd?.();
+    };
 
     if (this.useEdgeFunction && SUPABASE_URL && SUPABASE_ANON_KEY) {
       try {
-        await this._speakElevenLabs(text, onEnd);
+        await this._speakElevenLabs(text, safeOnEnd);
         return;
       } catch (err) {
         console.warn(
-          "ElevenLabs Edge Function unavailable, falling back to Web Speech:",
+          "ElevenLabs Edge Function unavailable — falling back to Web Speech:",
           err,
         );
         this.useEdgeFunction = false;
       }
     }
 
-    // Fallback: Web Speech API
-    this._speakWebSpeech(text, onEnd);
+    if (!this.stopped) {
+      this._speakWebSpeech(text, safeOnEnd);
+    }
   }
 
   private async _speakElevenLabs(
@@ -133,31 +129,38 @@ export class VoiceReader {
       body: JSON.stringify({ text }),
     });
 
-    if (!res.ok) throw new Error(`Edge Function returned ${res.status}`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Edge Function ${res.status}: ${body}`);
+    }
 
     const audioBlob = await res.blob();
     const audioUrl = URL.createObjectURL(audioBlob);
 
     this.currentAudio = new Audio(audioUrl);
+
     this.currentAudio.onended = () => {
       this.speaking = false;
       URL.revokeObjectURL(audioUrl);
-      onEnd?.();
+      if (!this.stopped) onEnd?.();
     };
+
     this.currentAudio.onerror = () => {
       this.speaking = false;
       URL.revokeObjectURL(audioUrl);
-      // Fall back to Web Speech on audio error
-      this._speakWebSpeech(text, onEnd);
+      if (!this.stopped) this._speakWebSpeech(text, onEnd);
     };
 
-    await this.currentAudio.play();
+    if (!this.stopped) {
+      await this.currentAudio.play();
+    } else {
+      URL.revokeObjectURL(audioUrl);
+    }
   }
 
   private _speakWebSpeech(text: string, onEnd?: () => void): void {
-    if (!this.synth) {
+    if (!this.synth || this.stopped) {
       this.speaking = false;
-      onEnd?.();
       return;
     }
 
@@ -175,11 +178,10 @@ export class VoiceReader {
     utterance.volume = 1.0;
     utterance.onend = () => {
       this.speaking = false;
-      onEnd?.();
+      if (!this.stopped) onEnd?.();
     };
     utterance.onerror = () => {
       this.speaking = false;
-      onEnd?.();
     };
     this.synth.speak(utterance);
   }
@@ -195,13 +197,18 @@ export class VoiceReader {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.speaking = false;
+
     if (this.currentAudio) {
+      this.currentAudio.onended = null;
+      this.currentAudio.onerror = null;
       this.currentAudio.pause();
       this.currentAudio.src = "";
       this.currentAudio = null;
     }
+
     this.synth?.cancel();
-    this.speaking = false;
   }
 
   isSupported(): boolean {
