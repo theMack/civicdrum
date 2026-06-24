@@ -1,5 +1,5 @@
-[project]
-id = "vctwodqmyrukatmpexkt"
+[api]
+enabled = true
 
 [functions.echo-voice]
 verify_jwt = false
